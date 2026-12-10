@@ -38,6 +38,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run 6-mode parity probe, late-lot retraction, and rollback isolation replay",
     )
 
+    subparsers.add_parser(
+        "hold-replay",
+        help="Replay overheat hold, per-batch recovery adjudication, and restart backfill",
+    )
+
     serve_parser = subparsers.add_parser(
         "serve",
         help="Start pure-stdlib ThreadingHTTPServer exposing /api/v1/stenter/ endpoints",
@@ -65,6 +70,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         if args.command == "fault-replay":
             result = runner.run_fault_replay()
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0 if result.get("passed") else 1
+
+        if args.command == "hold-replay":
+            result = runner.run_hold_replay()
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0 if result.get("passed") else 1
 

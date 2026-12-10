@@ -2,7 +2,7 @@
 
 ## 1. 模块依赖有向无环图（DAG）
 
-`src/stenter_weft_accum/` 严格划分为 7 个物理隔离的领域子包与顶层编排入口，依赖方向单向向下，杜绝循环引用与跨模块私有穿透：
+`src/stenter_weft_accum/` 严格划分为 8 个物理隔离的领域子包与顶层编排入口，依赖方向单向向下，杜绝循环引用与跨模块私有穿透：
 
 ```text
 Layer 0: selvedge_pin_ingest      stenter_state_wal
@@ -13,6 +13,8 @@ Layer 2:              chamber_shard_fold
                        │            │
 Layer 3:   overfeed_grad_step   shrink_drift_arbiter
                        │            │
+Layer 3b:      overheat_hold_recovery (ingest 契约 + WAL 持久化)
+                       │
 Layer 4:               weft_order_probe
                            │
 Top:         runner.py -> http_api.py / cli.py
@@ -40,9 +42,17 @@ Top:         runner.py -> http_api.py / cli.py
 ### 2.5 极端得分防上下溢漂移仲裁
 `shrink_drift_arbiter` 在计算多烘箱漂移权重前先过滤空烘箱（权重恒为 `0.0`），再对活跃烘箱得分除以温度后减去最大得分执行指数归一，即使面对 `+10^4` 或 `-10^4` 极端得分也不会触发溢出或全零下溢 `NaN`，活跃烘箱权重之和严格保持 `1.0`。
 
+### 2.6 过热停调闸门与逐批恢复裁定
+`overheat_hold_recovery` 面向中段烘箱过热停调场景，将"收批逐批裁定"建模为按 `(batch_key, chamber_idx)` 幂等的裁定状态机：
+
+- **停调窗零权重闸门**：`OverheatHoldArbiter.gate_frames` 在归一化之前把停调窗内（`event_ts_ms >= effective_watermark_ms`）的该烘箱有效帧改写为 `active=False` 的零值掩码帧（`mask_reason="overheat_hold"`），后续中心矩、整型归约与梯度步进对其天然零贡献（停调期样本不得影响调节）；生效水位之前的事件与已结算批次一律不改账。
+- **批不变稳定度统计**：裁定仅取停调窗内有效帧，按规范键排序去重（重复和接缝不计），在 34 位十进制上下文中做锚点平移中心矩归约，拆批、乱序、重复、`10^8` 级极端门幅基线下汇总与整批完全一致；零波动批次触发守护并保守清零连稳，证据不足批次保留连稳进度。
+- **连稳恢复与同口径放行**：连续 `required_stable` 批门幅均值/波动同时落入容差即裁定 `recovered`，恢复生效水位取恢复首批首个有效样本事件时间——该批样本当即全量进入调节（恢复首批与其他烘箱同口径），停调窗样本则永久排除。
+- **幂等回执与断流复原**：回执与代际进度在 `BEGIN IMMEDIATE` 事务内同事务落库，`(batch_key, chamber_idx)` 主键保证同批重试只重放回执、不重复推进连稳（同批重试不重复放行）；代际状态存于 `chamber_hold_episodes`，重启后由 WAL 复原（恢复资格跨断流保留），`opened_batch_watermark` 以单调 `rowid` 精确切分"开启前已结算"与"未结算"批次，后者经 `GET /api/v1/stenter/holds` 暴露并按幂等重提补齐再复核。裁定与闸门均为 O(批大小) 单趟处理，内存有界（运行守住性能）。
+
 ## 3. SQLite WAL 持久化与并发一致性
 
-`stenter_state_wal` 维护 `stenter_rules`、`chamber_batches` 与 `weft_checkpoints` 三张表，文件模式下启用 `WAL` 日志与外键约束。所有写入操作包裹在 `BEGIN IMMEDIATE` 事务内，通过 `expected_version` / `expected_generation` 乐观锁防止并发换版写穿；重复提交相同 `batch_key` 时返回 `duplicate_replay=True` 且不重复累加梯度。
+`stenter_state_wal` 维护 `stenter_rules`、`chamber_batches`、`weft_checkpoints`、`chamber_hold_episodes` 与 `hold_adjudication_receipts` 五张表，文件模式下启用 `WAL` 日志与外键约束。所有写入操作包裹在 `BEGIN IMMEDIATE` 事务内，通过 `expected_version` / `expected_generation` 乐观锁防止并发换版写穿；重复提交相同 `batch_key` 时返回 `duplicate_replay=True` 且不重复累加梯度；停调裁定回执与代际进度在同一事务落库，`(batch_key, chamber_idx)` 重复裁定只重放不推进。
 
 ## 4. 二期演进预留钩子
 

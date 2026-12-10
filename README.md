@@ -24,11 +24,14 @@ PYTHONPATH=src python3 -m stenter_weft_accum.cli bench --items 800 --batches 16
 # 运行六态切批对拍、迟到匹布撤回与退版代际隔离故障回放
 PYTHONPATH=src python3 -m stenter_weft_accum.cli fault-replay
 
+# 运行中段烘箱过热停调、逐批恢复裁定与断流补齐故障回放
+PYTHONPATH=src python3 -m stenter_weft_accum.cli hold-replay
+
 # 启动本地 HTTP API 服务
 PYTHONPATH=src python3 -m stenter_weft_accum.cli serve --host 127.0.0.1 --port 8000
 ```
 
-## 系统架构与七大独立业务模块
+## 系统架构与八大独立业务模块
 
 核心源码位于 `src/stenter_weft_accum/`，各业务子包按严格有向无环图（DAG）分层组织，仅通过 `contracts.py` 与 `service.py` 公开契约通信：
 
@@ -39,6 +42,7 @@ PYTHONPATH=src python3 -m stenter_weft_accum.cli serve --host 127.0.0.1 --port 8
 | `chamber_shard_fold` | 多烘箱区段分片确定性归约 | `10**8` 定点整型微累积、128 位可逆键集合摘要、迟到匹布精确撤回 |
 | `overfeed_grad_step` | 超喂率与扩幅梯度微批累积与步进 | 整数梯度微批等价合批、L2 范数限幅、逆平方根衰减、换版/退版代际隔离 |
 | `shrink_drift_arbiter` | 经纬缩率漂移监测与离群烘箱隔离 | 最大值平移指数归一防上下溢、空烘箱零权重排除、离群烘箱自动隔离 |
+| `overheat_hold_recovery` | 中段烘箱过热停调与逐批恢复裁定 | 停调窗样本零权重闸门、连稳逐批裁定幂等回执、恢复资格跨断流保留、未结算批次补齐复核 |
 | `stenter_state_wal` | SQLite WAL 针铗张力版本与检查点存储 | `BEGIN IMMEDIATE` 乐观锁、批次幂等重放、匹布撤回与版本回滚审计 |
 | `weft_order_probe` | 六态对拍验证器与流式内存/延迟基准 | 逐条/微批/合批/乱序/分片/掩码 `<=1e-12` 对拍与 `tracemalloc` O(N) 监测 |
 
@@ -56,6 +60,8 @@ PYTHONPATH=src python3 -m stenter_weft_accum.cli serve --host 127.0.0.1 --port 8
 - `POST /api/v1/stenter/rules`：按乐观锁发布新版本针铗张力规则并切换代际。
 - `POST /api/v1/stenter/rollback`：回滚至历史规则版本、作废退版代际批次并隔离残留梯度。
 - `POST /api/v1/stenter/retract`：按 `lot_id` 精确撤回迟到或返修匹布的累积贡献。
+- `POST /api/v1/stenter/holds`：按生效水位对单个烘箱开启过热停调（可覆盖连稳所需批次数）。
+- `GET /api/v1/stenter/holds`：查询停调代际、连稳进度、近期恢复记录与未结算批次清单。
 
 ## 二期演进预留扩展点
 

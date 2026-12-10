@@ -19,6 +19,8 @@ ROUTE_TABLE: List[Dict[str, str]] = [
     {"method": "POST", "path": "/api/v1/stenter/rules", "summary": "Publish a new stenter tension rule version"},
     {"method": "POST", "path": "/api/v1/stenter/rollback", "summary": "Roll back active rule version and isolate stale state"},
     {"method": "POST", "path": "/api/v1/stenter/retract", "summary": "Retract a late-recalled fabric lot from accumulator"},
+    {"method": "POST", "path": "/api/v1/stenter/holds", "summary": "Open an overheat hold episode for one chamber"},
+    {"method": "GET", "path": "/api/v1/stenter/holds", "summary": "Inspect hold episodes, recovery progress, and unsettled batches"},
 ]
 
 
@@ -68,6 +70,12 @@ class StenterRouter:
 
             if upper_method == "POST" and path == "/api/v1/stenter/retract":
                 return self._handle_retract(payload)
+
+            if upper_method == "POST" and path == "/api/v1/stenter/holds":
+                return self._handle_open_hold(payload)
+
+            if upper_method == "GET" and path == "/api/v1/stenter/holds":
+                return int(HTTPStatus.OK), self._runner.get_hold_status()
 
             return int(HTTPStatus.NOT_FOUND), {
                 "error": "not_found",
@@ -150,6 +158,25 @@ class StenterRouter:
         if not lot_id:
             raise ValueError("lot_id must be non-empty")
         result = self._runner.retract_lot(lot_id=lot_id)
+        return int(HTTPStatus.OK), result
+
+    def _handle_open_hold(
+        self, payload: Dict[str, Any]
+    ) -> Tuple[int, Dict[str, object]]:
+        reason = str(payload.get("reason", "overheat_hold")).strip()
+        if not reason:
+            raise ValueError("reason must be non-empty")
+        required_stable = (
+            None
+            if payload.get("required_stable") is None
+            else int(payload["required_stable"])
+        )
+        result = self._runner.open_hold(
+            chamber_idx=int(payload["chamber_idx"]),
+            reason=reason,
+            effective_watermark_ms=int(payload["effective_watermark_ms"]),
+            required_stable=required_stable,
+        )
         return int(HTTPStatus.OK), result
 
 

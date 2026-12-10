@@ -10,6 +10,7 @@ from .chamber_shard_fold import (
     empty_scaled_accum,
 )
 from .overfeed_grad_step import OverfeedGradStepper
+from .overheat_hold_recovery import HoldRecoveryPolicy, OverheatHoldArbiter
 from .selvedge_pin_ingest import PinFrameSample, SelvedgePinIngestor, WatermarkPolicy
 from .shrink_drift_arbiter import ShrinkDriftArbiter
 from .stenter_state_wal import RuleVersionRecord, StenterStateWALStore
@@ -21,7 +22,8 @@ class StenterWeftRunner:
     """End-to-end orchestrator propagating active stenter rules across all stages."""
 
     def __init__(
-        self, db_path: str = ":memory:", initial_watermark_ms: int = 1_700_000_050_000
+        self, db_path: str = ":memory:", initial_watermark_ms: int = 1_700_000_050_000,
+        hold_policy: Optional[HoldRecoveryPolicy] = None,
     ) -> None:
         self._lock = threading.RLock()
         self._store = StenterStateWALStore(db_path=db_path)
@@ -32,6 +34,7 @@ class StenterWeftRunner:
         self._stepper = OverfeedGradStepper(initial_rule=self._active_rule)
         self._arbiter = ShrinkDriftArbiter()
         self._probe = WeftOrderProbe()
+        self._hold_arbiter = OverheatHoldArbiter(self._store, hold_policy)
         self._generation_accum: ScaledMicroAccum = empty_scaled_accum(self._active_rule.rule_version, "gen-accum")
         self._generation_buckets: Dict[int, ChamberMomentBucket] = {}
         self._last_drift_summary: Optional[Dict[str, object]] = None
@@ -60,10 +63,18 @@ class StenterWeftRunner:
                 self._ingestor.advance_watermark(watermark_ms)
 
             ingest_res = self._ingestor.ingest_batch(samples, override_watermark_ms=effective_wm)
-            scale_res = self._scaler.scale_frames(ingest_res.accepted_frames, rule)
+            hold_receipts = self._hold_arbiter.adjudicate_batch(
+                batch_key, ingest_res.accepted_frames, rule
+            )
+            gated_frames, hold_excluded = self._hold_arbiter.gate_frames(ingest_res.accepted_frames)
+            scale_res = self._scaler.scale_frames(gated_frames, rule)
             shard_accum = self._folder.fold_shard(scale_res.signals, rule.rule_version, batch_key)
             shard_digest = compute_accum_parity_digest(shard_accum)
             primary_lot = samples[0].lot_id if samples else "LOT-EMPTY"
+            hold_summary = {
+                "excluded_frames": hold_excluded,
+                "open_hold_chambers": self._hold_arbiter.open_hold_chambers(),
+            }
 
             receipt = self._store.register_batch_idempotent(
                 batch_key, target_version, primary_lot, len(samples), shard_accum.valid_count, shard_digest
@@ -73,6 +84,8 @@ class StenterWeftRunner:
                 return {
                     "batch_receipt": receipt.to_dict(), "duplicate_replay": True,
                     "active_rule": rule.to_dict(), "parity_digest": shard_digest,
+                    "hold_adjudication": [r.to_dict() for r in hold_receipts],
+                    "hold_gate": hold_summary,
                     "checkpoint": None if ckpt is None else ckpt.to_dict(),
                 }
 
@@ -99,6 +112,8 @@ class StenterWeftRunner:
                 "scaling": scale_res.to_summary(), "fold": merged_fold.to_dict(),
                 "step": None if step_decision is None else step_decision.to_dict(),
                 "drift": self._last_drift_summary, "checkpoint": ckpt.to_dict(),
+                "hold_adjudication": [r.to_dict() for r in hold_receipts],
+                "hold_gate": hold_summary,
             }
 
     def publish_rule(
@@ -155,6 +170,23 @@ class StenterWeftRunner:
                 "fold": fold_res.to_dict(), "checkpoint": ckpt.to_dict(),
             }
 
+    def open_hold(
+        self, chamber_idx: int, reason: str, effective_watermark_ms: int,
+        required_stable: Optional[int] = None,
+    ) -> Dict[str, object]:
+        with self._lock:
+            episode = self._hold_arbiter.open_hold(
+                chamber_idx, reason, effective_watermark_ms, required_stable
+            )
+            return {
+                "hold_episode": episode.to_dict(),
+                "open_hold_chambers": self._hold_arbiter.open_hold_chambers(),
+            }
+
+    def get_hold_status(self) -> Dict[str, object]:
+        with self._lock:
+            return self._hold_arbiter.status()
+
     def get_state(self) -> Dict[str, object]:
         with self._lock:
             rule = self._sync_rule_state()
@@ -166,6 +198,10 @@ class StenterWeftRunner:
                 "accumulator": self._generation_accum.to_summary(),
                 "parity_digest": compute_accum_parity_digest(self._generation_accum),
                 "drift": self._last_drift_summary,
+                "holds": {
+                    "open_hold_chambers": self._hold_arbiter.open_hold_chambers(),
+                    "unsettled_count": len(self._hold_arbiter.unsettled_batches()),
+                },
                 "latest_checkpoint": None if latest is None else latest.to_dict(),
             }
 
@@ -197,6 +233,166 @@ class StenterWeftRunner:
 
     def run_fault_replay(self) -> Dict[str, object]:
         return self._probe.run_fault_replay(self._sync_rule_state()).to_dict()
+
+    def run_hold_replay(self) -> Dict[str, object]:
+        """Fault-injection replay of the overheat hold -> recovery adjudication flow.
+
+        Proves end to end: held-period samples never touch adjustment, per-batch
+        receipts stay idempotent, recovery eligibility survives a stream interruption,
+        unsettled batches are backfilled, and the first recovery batch is applied
+        with the same caliber as every other chamber.
+        """
+        import os
+        import shutil
+        import tempfile
+
+        tmpdir = tempfile.mkdtemp(prefix="stenter-hold-replay-")
+        base_ts = 1_700_000_000_000
+        t_hold = base_ts + 500
+        wm = base_ts + 1_000_000
+        target = 1600.0
+
+        def mk_samples(lot: str, ts0: int, width_by_chamber: Dict[int, float], jitter: float = 0.1):
+            samples = []
+            for chamber in (1, 2, 3, 4):
+                base_w = width_by_chamber[chamber]
+                for seq in range(1, 5):
+                    samples.append(
+                        PinFrameSample(
+                            lot_id=lot, chamber_idx=chamber, seq_no=seq,
+                            event_ts_ms=ts0 + (chamber * 4 + seq) * 10,
+                            width_mm=base_w + (seq - 2.5) * jitter,
+                            weft_skew_deg=0.2, pin_tension_n=48.0,
+                        )
+                    )
+            return samples
+
+        def masked_as_seam(samples, chambers, lo_ts, hi_ts):
+            return [
+                PinFrameSample(
+                    s.lot_id, s.chamber_idx, s.seq_no, s.event_ts_ms, s.width_mm,
+                    s.weft_skew_deg, s.pin_tension_n,
+                    is_seam_pad=s.chamber_idx in chambers and lo_ts <= s.event_ts_ms < hi_ts,
+                )
+                for s in samples
+            ]
+
+        checks: Dict[str, bool] = {}
+        try:
+            db_path = os.path.join(tmpdir, "hold-replay.db")
+            runner_a = StenterWeftRunner(db_path=db_path, initial_watermark_ms=base_ts)
+            try:
+                pre = mk_samples("LOT-PRE", base_ts, {1: 1600.1, 2: 1600.2, 3: 1599.9, 4: 1600.0})
+                runner_a.submit_batch("pre-hold", pre, watermark_ms=wm)
+                runner_a.open_hold(2, "mid-oven-overheat", t_hold, required_stable=2)
+
+                drift = mk_samples("LOT-D1", base_ts + 1000, {1: 1600.1, 2: 1610.0, 3: 1600.0, 4: 1600.1})
+                res_drift = runner_a.submit_batch("hold-drift-1", drift, watermark_ms=wm)
+                rec_drift = res_drift["hold_adjudication"][0]
+                checks["held_samples_excluded"] = res_drift["hold_gate"]["excluded_frames"] == 4
+                checks["unstable_decision"] = rec_drift["decision"] == "unstable"
+
+                stable1 = mk_samples("LOT-S1", base_ts + 2000, {1: 1600.1, 2: 1600.3, 3: 1600.0, 4: 1599.9})
+                res_s1 = runner_a.submit_batch("hold-stable-1", stable1, watermark_ms=wm)
+                checks["stable_progress"] = (
+                    res_s1["hold_adjudication"][0]["decision"] == "stable"
+                    and res_s1["hold_adjudication"][0]["consecutive_stable_after"] == 1
+                )
+
+                # 模拟分片崩溃:批次已登记但未及裁定(形成未结算批次)。
+                runner_a.store.register_batch_idempotent("orphan-b", 1, "LOT-ORPHAN", 4, 4, "orphan-digest")
+                pre_restart_parity = runner_a.get_state()["parity_digest"]
+                pre_restart_stepper = runner_a.get_state()["stepper"]
+            finally:
+                runner_a.close()
+
+            # 断流重启:恢复资格与未结算批次从 WAL 复原。
+            runner_b = StenterWeftRunner(db_path=db_path, initial_watermark_ms=base_ts)
+            try:
+                status_b = runner_b.get_hold_status()
+                checks["streak_preserved_across_restart"] = (
+                    len(status_b["open_holds"]) == 1
+                    and status_b["open_holds"][0]["consecutive_stable"] == 1
+                )
+                checks["unsettled_listed"] = any(
+                    item["batch_key"] == "orphan-b" for item in status_b["unsettled_batches"]
+                )
+
+                orphan = mk_samples("LOT-ORPHAN", base_ts + 2500, {1: 1600.0, 2: 1600.1, 3: 1600.0, 4: 1600.1})
+                orphan = [s for s in orphan if s.chamber_idx != 2]
+                res_orphan = runner_b.submit_batch("orphan-b", orphan, watermark_ms=wm)
+                checks["unsettled_backfilled"] = (
+                    res_orphan["duplicate_replay"]
+                    and len(res_orphan["hold_adjudication"]) == 1
+                    and not res_orphan["hold_adjudication"][0]["duplicate_replay"]
+                    and runner_b.get_hold_status()["unsettled_count"] == 0
+                )
+
+                stable2 = mk_samples("LOT-S2", base_ts + 3000, {1: 1600.0, 2: 1600.4, 3: 1600.1, 4: 1600.0})
+                res_s2 = runner_b.submit_batch("hold-stable-2", stable2, watermark_ms=wm)
+                rec_s2 = res_s2["hold_adjudication"][0]
+                checks["recovery_released"] = rec_s2["decision"] == "recovered" and rec_s2["released"]
+                checks["first_recovery_batch_applied"] = (
+                    res_s2["hold_gate"]["excluded_frames"] == 0
+                    and res_s2["step"] is not None and res_s2["step"]["valid_count"] == 16
+                )
+
+                retry = runner_b.submit_batch("hold-stable-2", stable2, watermark_ms=wm)
+                released_eps = runner_b.get_hold_status()["released_recent"]
+                checks["retry_no_double_release"] = (
+                    retry["duplicate_replay"]
+                    and retry["hold_adjudication"][0]["duplicate_replay"]
+                    and len(released_eps) == 1
+                    and released_eps[0]["consecutive_stable"] == 2
+                )
+
+                held_parity = runner_b.get_state()["parity_digest"]
+                held_stepper = runner_b.get_state()["stepper"]
+            finally:
+                runner_b.close()
+
+            # 等价基线:同一逻辑流,停调窗内 ch2 样本直接掩码,无任何停调操作;
+            # 与受控流一样在断点处切分两段(运行态累积器不跨重启保留)。
+            runner_c1 = StenterWeftRunner(db_path=":memory:", initial_watermark_ms=base_ts)
+            try:
+                runner_c1.submit_batch("pre-hold", pre, watermark_ms=wm)
+                runner_c1.submit_batch("hold-drift-1", masked_as_seam(drift, {2}, t_hold, wm), watermark_ms=wm)
+                runner_c1.submit_batch("hold-stable-1", masked_as_seam(stable1, {2}, t_hold, wm), watermark_ms=wm)
+                clean_pre_parity = runner_c1.get_state()["parity_digest"]
+                clean_pre_stepper = runner_c1.get_state()["stepper"]
+            finally:
+                runner_c1.close()
+            runner_c2 = StenterWeftRunner(db_path=":memory:", initial_watermark_ms=base_ts)
+            try:
+                runner_c2.submit_batch("hold-stable-2", stable2, watermark_ms=wm)
+                clean_parity = runner_c2.get_state()["parity_digest"]
+                clean_stepper = runner_c2.get_state()["stepper"]
+            finally:
+                runner_c2.close()
+
+            checks["equivalence_parity_match"] = (
+                pre_restart_parity == clean_pre_parity and held_parity == clean_parity
+            )
+            checks["equivalence_stepper_match"] = (
+                pre_restart_stepper["overfeed_param"] == clean_pre_stepper["overfeed_param"]
+                and pre_restart_stepper["expand_param"] == clean_pre_stepper["expand_param"]
+                and held_stepper["overfeed_param"] == clean_stepper["overfeed_param"]
+                and held_stepper["expand_param"] == clean_stepper["expand_param"]
+            )
+            passed = all(checks.values())
+            return {
+                "passed": passed,
+                "checks": checks,
+                "recovery_episode": released_eps[0] if released_eps else None,
+                "equivalence": {
+                    "held_parity": held_parity,
+                    "clean_parity": clean_parity,
+                    "held_overfeed_param": held_stepper["overfeed_param"],
+                    "clean_overfeed_param": clean_stepper["overfeed_param"],
+                },
+            }
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
 
     def run_bench(self, items: int = 800, batches: int = 16) -> Dict[str, object]:
         return self._probe.run_streaming_benchmark(items, batches, self._sync_rule_state()).to_dict()
